@@ -1,0 +1,142 @@
+--- a/dcd_dwc2.c
++++ b/dcd_dwc2.c
+@@ -70,6 +70,10 @@
+ } dcd_data_t;
+ 
+ static dcd_data_t _dcd_data;
++// N31 has one isochronous OUT endpoint, the 1 ms playback/haptics stream.
++enum { AUDIO_OUT = 2 };
++static uint16_t out_start_frame;
++static bool out_odd;
+ 
+ CFG_TUD_MEM_SECTION static struct {
+   TUD_EPBUF_DEF(setup_packet, 8);
+@@ -273,6 +277,8 @@
+   dwc2->daintmsk |= TU_BIT(epnum + DAINT_SHIFT(dir));
+ }
+ 
++static void handle_rxflvl_irq(uint8_t rhport);
++
+ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall) {
+   (void) rhport;
+ 
+@@ -304,17 +310,20 @@
+     if ((epnum == 0) || !(dep->doepctl & DOEPCTL_EPENA)) {
+       dep->doepctl |= stall ? DOEPCTL_STALL : 0;
+     } else {
+-      // Asserting GONAK is required to STALL an OUT endpoint.
+-      // Simpler to use polling here, we don't use the "B"OUTNAKEFF interrupt
+-      // anyway, and it can't be cleared by user code. If this while loop never
+-      // finishes, we have bigger problems than just the stack.
++      // In slave mode the core asserts GOUTNAKEFF only after software
++      // pops its global NAK marker. Process earlier RX entries normally.
+       dwc2->dctl |= DCTL_SGONAK;
+-      while ((dwc2->gintsts & GINTSTS_BOUTNAKEFF_Msk) == 0) {}
+-
+-      // Ditto here disable the endpoint.
+-      dep->doepctl |= DOEPCTL_EPDIS | (stall ? DOEPCTL_STALL : 0);
+-      while ((dep->doepint & DOEPINT_EPDISD_Msk) == 0) {}
++      for (unsigned spins = 0; !(dwc2->gintsts & GINTSTS_BOUTNAKEFF) && spins < 100000u; ++spins) {
++        if (dwc2->gintsts & GINTSTS_RXFLVL) handle_rxflvl_irq(rhport);
++      }
+ 
++      // The retiring transfer can complete while earlier packets drain.
++      if (dep->doepctl & DOEPCTL_EPENA) {
++        dep->doepctl |= DOEPCTL_EPDIS | DOEPCTL_SNAK | (stall ? DOEPCTL_STALL : 0);
++        for (unsigned spins = 0; !(dep->doepint & DOEPINT_EPDISD) && spins < 100000u; ++spins) {}
++      } else if (stall) {
++        dep->doepctl |= DOEPCTL_STALL;
++      }
+       dep->doepint = DOEPINT_EPDISD;
+ 
+       // Allow other OUT endpoints to keep receiving.
+@@ -357,13 +366,25 @@
+   dwc2_depctl_t depctl = {.value = dep->ctl};
+   depctl.clear_nak = 1;
+   depctl.enable = 1;
+-  if (depctl.type == DEPCTL_EPTYPE_ISOCHRONOUS && xfer->interval == 1) {
++  if (depctl.type == DEPCTL_EPTYPE_ISOCHRONOUS) {
+     const dwc2_dsts_t dsts = {.value = dwc2->dsts};
+-    const uint32_t odd_now = dsts.frame_number & 1u;
+-    if (odd_now) {
+-      depctl.set_data0_iso_even = 1;
+-    } else {
+-      depctl.set_data1_iso_odd = 1;
++    depctl.set_data0_iso_even = 0;
++    depctl.set_data1_iso_odd = 0;
++    if (xfer->interval == 1) {
++      const uint32_t odd_now = dsts.frame_number & 1u;
++      if (odd_now) {
++        depctl.set_data0_iso_even = 1;
++      } else {
++        depctl.set_data1_iso_odd = 1;
++      }
++    } else if (dir == TUSB_DIR_OUT && epnum == AUDIO_OUT) {
++      dwc2->gintsts = GINTSTS_PXFR_INCOMPISOOUT;
++      out_start_frame = dsts.frame_number;
++      if (out_odd) {
++        depctl.set_data1_iso_odd = 1;
++      } else {
++        depctl.set_data0_iso_even = 1;
++      }
+     }
+   }
+ 
+@@ -552,6 +573,7 @@
+ 
+   usbd_spin_lock(false);
+ 
++  out_odd = false;
+   _dcd_data.allocated_epin_count = 0;
+ 
+   // Disable non-control interrupt
+@@ -582,6 +604,10 @@
+ bool dcd_edpt_iso_activate(uint8_t rhport,  tusb_desc_endpoint_t const * p_endpoint_desc) {
+   // Disable EP to clear potential incomplete transfers
+   edpt_disable(rhport, p_endpoint_desc->bEndpointAddress, false);
++  if (tu_edpt_dir(p_endpoint_desc->bEndpointAddress) == TUSB_DIR_OUT) {
++    dwc2_regs_t* dwc2 = DWC2_REG(rhport);
++    dwc2->epout[tu_edpt_number(p_endpoint_desc->bEndpointAddress)].intr = DOEPINT_XFRC | DOEPINT_EPDISD;
++  }
+   edpt_activate(rhport, p_endpoint_desc);
+   return true;
+ }
+@@ -723,7 +749,8 @@
+     dwc2->epout[0].doeptsiz |= (3 << DOEPTSIZ_STUPCNT_Pos);
+   }
+ 
+-  dwc2->gintmsk |= GINTMSK_OEPINT | GINTMSK_IEPINT;
++  out_odd = false;
++  dwc2->gintmsk |= GINTMSK_OEPINT | GINTMSK_IEPINT | GINTMSK_PXFRM_IISOOXFRM;
+ }
+ 
+ static void handle_enum_done(uint8_t rhport) {
+@@ -1109,6 +1136,28 @@
+     // IEPINT bit read-only, clear using DIEPINTn
+     handle_ep_irq(rhport, TUSB_DIR_IN);
+   }
++
++  if (gintsts & GINTSTS_PXFR_INCOMPISOOUT) {
++    dwc2->gintsts = GINTSTS_PXFR_INCOMPISOOUT;
++  }
++  {
++    dwc2_dep_t* ep = &dwc2->epout[AUDIO_OUT];
++    dwc2_depctl_t ctl = {.value = ep->ctl};
++    dwc2_dsts_t status = {.value = dwc2->dsts};
++    // High-speed bInterval=4 keeps a fixed microframe parity for the stream.
++    // Flip after two missed 1 ms periods so foreground poll gaps never false-trigger.
++    if (ctl.enable && ctl.type == DEPCTL_EPTYPE_ISOCHRONOUS &&
++        status.enum_speed == DCFG_SPEED_HIGH && !status.suspend_status &&
++        !(gintsts & GINTSTS_USBRST) &&
++        ((status.frame_number - out_start_frame) & 0x3fffu) >= 16u) {
++      edpt_disable(rhport, AUDIO_OUT, false);
++      if (!(ep->intr & DOEPINT_XFRC)) {
++        out_odd = !out_odd;
++        ep->intr = DOEPINT_EPDISD;
++        edpt_schedule_packets(rhport, AUDIO_OUT, TUSB_DIR_OUT);
++      }
++    }
++  }
+ }
+ 
+ #if CFG_TUD_TEST_MODE

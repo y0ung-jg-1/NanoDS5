@@ -1,0 +1,195 @@
+--- a/hid_device.c
++++ b/hid_device.c
+@@ -63,6 +63,45 @@
+ static hidd_interface_t _hidd_itf[CFG_TUD_HID];
+ CFG_TUD_MEM_SECTION static hidd_epbuf_t _hidd_epbuf[CFG_TUD_HID];
+
++#include "input_history.h"
++
++/* The NanoOS loop drains its Bluetooth queue between USB task passes. */
++extern bool ds5_usb_has_room(void);
++extern bool ds5_usb_native_current(void);
++extern void ds5_link_interrupt_armed(bool armed);
++extern bool ds5_usb_read_profile(uint8_t port,const tusb_control_request_t *req);
++extern bool ds5_usb_readable(uint8_t instance,uint8_t type,uint8_t id);
++extern bool ds5_usb_submit(const uint8_t *report,uint16_t size);
++extern bool ds5_usb_can_write(uint16_t value);
++extern bool ds5_usb_finish_write(uint8_t port,const tusb_control_request_t *req,const uint8_t *buf,uint16_t n);
++extern void ds5_usb_reconnect(void);
++extern uint16_t n31_control_received(void);
++extern bool ds5_usb_wait_for_prior_game_write(void);
++static bool out_paused;
++static uint16_t held_out_size;
++
++/* TinyUSB owns epout until we post it again. Its reserved queue slot
++ * stays available while an earlier control write finishes. */
++void ds5_usb_flush_held_out(bool reset) {
++  if (!held_out_size || (!reset && ds5_usb_wait_for_prior_game_write())) return;
++  (void)ds5_usb_submit(_hidd_epbuf[0].epout,held_out_size);
++  held_out_size=0;
++  ds5_link_interrupt_armed(false);
++}
++void ds5_usb_resume_out(void) {
++  hidd_interface_t *hid=&_hidd_itf[0];
++  if (!out_paused) return;
++  if (held_out_size) {
++    ds5_usb_flush_held_out(false);
++    if (held_out_size) return;
++  }
++  if (hid->ep_out && tud_ready() && ds5_usb_has_room() &&
++      usbd_edpt_xfer(0,hid->ep_out,_hidd_epbuf[0].epout,CFG_TUD_HID_EP_BUFSIZE)) {
++    out_paused=false;
++    ds5_link_interrupt_armed(true);
++  }
++}
++
+ /*------------- Helpers -------------*/
+ TU_ATTR_ALWAYS_INLINE static inline uint8_t get_index_by_itfnum(uint8_t itf_num) {
+   for (uint8_t i = 0; i < CFG_TUD_HID; i++) {
+@@ -124,6 +163,8 @@
+     p_epbuf->epin[0] = report_id;
+     TU_VERIFY(0 == tu_memcpy_s(p_epbuf->epin + 1, CFG_TUD_HID_EP_BUFSIZE - 1, report, len));
+     len++;
++  } else if (len == 64 && CFG_TUD_HID_EP_BUFSIZE >= 64) {
++    n31_copy_report(p_epbuf->epin, report);
+   } else {
+     TU_VERIFY(0 == tu_memcpy_s(p_epbuf->epin, CFG_TUD_HID_EP_BUFSIZE, report, len));
+   }
+@@ -217,6 +258,9 @@
+
+ void hidd_reset(uint8_t rhport) {
+   (void)rhport;
++  out_paused=false;
++  ds5_usb_flush_held_out(true);
++  ds5_link_interrupt_armed(false);
+   tu_memclr(_hidd_itf, sizeof(_hidd_itf));
+ }
+
+@@ -263,7 +307,12 @@
+
+   // Prepare for output endpoint
+   if (p_hid->ep_out) {
+-    TU_ASSERT(usbd_edpt_xfer(rhport, p_hid->ep_out, p_epbuf->epout, CFG_TUD_HID_EP_BUFSIZE), drv_len);
++    out_paused=true;
++    if (!ds5_usb_native_current() || ds5_usb_has_room()) {
++      TU_ASSERT(usbd_edpt_xfer(rhport, p_hid->ep_out, p_epbuf->epout, CFG_TUD_HID_EP_BUFSIZE), drv_len);
++      ds5_link_interrupt_armed(true);
++      out_paused=false;
++    }
+   }
+
+   return drv_len;
+@@ -304,12 +353,14 @@
+           uint8_t const report_type = tu_u16_high(request->wValue);
+           uint8_t const report_id = tu_u16_low(request->wValue);
+
++          if (!hid_itf && ds5_usb_read_profile(rhport,request)) return true;
++          TU_VERIFY(ds5_usb_readable(hid_itf,report_type, report_id));
+           uint8_t* report_buf = p_epbuf->ctrl;
+           uint16_t req_len = tu_min16(request->wLength, CFG_TUD_HID_EP_BUFSIZE);
+           uint16_t xferlen = 0;
+
+           // If host request a specific Report ID, add ID to as 1 byte of response
+-          if ((report_id != HID_REPORT_TYPE_INVALID) && (req_len > 1)) {
++          if ((report_id != HID_REPORT_TYPE_INVALID) && (req_len > 0)) {
+             *report_buf++ = report_id;
+             req_len--;
+             xferlen++;
+@@ -324,22 +375,22 @@
+
+       case HID_REQ_CONTROL_SET_REPORT:
+         if (stage == CONTROL_STAGE_SETUP) {
+-          TU_VERIFY(request->wLength <= CFG_TUD_HID_EP_BUFSIZE);
++          TU_VERIFY(!hid_itf && request->bmRequestType==0x21 && ds5_usb_can_write(request->wValue) &&
++                    request->wLength<=CFG_TUD_HID_EP_BUFSIZE);
+           tud_control_xfer(rhport, request, p_epbuf->ctrl, request->wLength);
+-        } else if (stage == CONTROL_STAGE_ACK) {
+-          uint8_t const report_type = tu_u16_high(request->wValue);
+-          uint8_t const report_id = tu_u16_low(request->wValue);
+-
+-          uint8_t const* report_buf = p_epbuf->ctrl;
+-          uint16_t report_len = tu_min16(request->wLength, CFG_TUD_HID_EP_BUFSIZE);
+-
+-          // If host request a specific Report ID, extract report ID in buffer before invoking callback
+-          if ((report_id != HID_REPORT_TYPE_INVALID) && (report_len > 1) && (report_id == report_buf[0])) {
+-            report_buf++;
+-            report_len--;
++        } else {
++          const uint8_t *body = p_epbuf->ctrl;
++          uint16_t n = request->wLength;
++          TU_VERIFY(stage != CONTROL_STAGE_DATA || n31_control_received() == n);
++          if (n > 1 && body[0] == tu_u16_low(request->wValue)) {
++            ++body;
++            --n;
+           }
+-
+-          tud_hid_set_report_cb(hid_itf, report_id, (hid_report_type_t) report_type, report_buf, report_len);
++          if (stage == CONTROL_STAGE_DATA) {
++            TU_VERIFY(ds5_usb_finish_write(rhport,request,body,n));
++          } else if (stage == CONTROL_STAGE_ACK && request->wValue == 0x03f6 && n && body[0] == 3) {
++            ds5_usb_reconnect();
++          }
+         }
+         break;
+
+@@ -406,14 +457,21 @@
+     }
+   } else {
+     // Output report
+     if (XFER_RESULT_SUCCESS == result) {
++      if (!instance && ds5_usb_wait_for_prior_game_write() && xferred_bytes>=2 &&
++          xferred_bytes<=CFG_TUD_HID_EP_BUFSIZE && p_epbuf->epout[0]==2) {
++        held_out_size=(uint16_t)xferred_bytes;
++        out_paused=true;
++        return true;
++      }
+       tud_hid_set_report_cb(instance, 0, HID_REPORT_TYPE_OUTPUT, p_epbuf->epout, (uint16_t)xferred_bytes);
+     } else {
+       tud_hid_report_failed_cb(instance, HID_REPORT_TYPE_OUTPUT, p_epbuf->epout, (uint16_t) xferred_bytes);
+     }
+
+-    // prepare for new transfer
+-    TU_ASSERT(usbd_edpt_xfer(rhport, p_hid->ep_out, p_epbuf->epout, CFG_TUD_HID_EP_BUFSIZE));
++    ds5_link_interrupt_armed(false);
++    out_paused=true;
++    ds5_usb_resume_out();
+   }
+
+   return true;
+--- a/usbd_control.c
++++ b/usbd_control.c
+@@ -126,15 +126,26 @@
+ //--------------------------------------------------------------------+
+ void usbd_control_reset(void);
+ void usbd_control_set_request(const tusb_control_request_t* request);
++uint16_t n31_control_received(void) { return _ctrl_xfer.total_xferred; }
++
+ void usbd_control_set_complete_callback(usbd_control_xfer_cb_t fp);
+ bool usbd_control_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes);
+
++extern void ds5_usb_cancel_control(void);
++extern void ds5_usb_flush_held_out(bool reset);
++extern bool ds5_usb_hid_status_pending(void);
+ void usbd_control_reset(void) {
++  ds5_usb_cancel_control();
+   tu_varclr(&_ctrl_xfer);
+ }
+
+ // Set complete callback
+ void usbd_control_set_complete_callback(usbd_control_xfer_cb_t fp) {
++  // A new SETUP first clears the previous completion callback.
++  if (fp == NULL) {
++    ds5_usb_cancel_control();
++    ds5_usb_flush_held_out(false);
++  }
+   _ctrl_xfer.complete_cb = fp;
+ }
+
+@@ -194,6 +205,7 @@
+     }
+
+     if (is_ok) {
++      if (ds5_usb_hid_status_pending()) return true;
+       TU_ASSERT(status_stage_xact(rhport, &_ctrl_xfer.request));
+     } else {
+       // Stall both IN and OUT control endpoint

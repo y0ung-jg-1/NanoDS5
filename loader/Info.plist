@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>io.github.nanods5.launcher</string>
+<key>CFBundleName</key><string>NanoDS5</string>
+<key>CFBundleExecutable</key><string>nanoosboot</string>
+<key>HBAppKind</key><integer>1</integer>
+<key>HBIconGlyph</key><string>gamepad</string>
+<key>HBIconColor</key><string>#2f7fe8</string>
+</dict></plist>

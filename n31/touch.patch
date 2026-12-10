@@ -1,0 +1,25 @@
+--- a/touch.c
++++ b/touch.c
+@@ -64,7 +64,9 @@
+  * words (FM radio pins, not I2C1), the i2 layout changed (input.h) and
+  * "ib" = input.c's boot I2C1 log (input_i2c_recover). */
+ #define POLL_US 8000u
++#ifndef DRAIN_MAX
+ #define DRAIN_MAX 16u           /* further reports read in one poll (touch_poll) */
++#endif
+ #define BYTE_US 500u
+ #define FETCH_MAX 112u          /* 5 contacts: 2 + 0x12 + 5 * 16 payload bytes + header */
+ #define TRIES 5u               /* RetailOS: 5, 1 ms apart */
+@@ -325,7 +327,12 @@
+      * fell behind and every move and lift arrived late. Read what waits now: all of it for a
+      * game (touch_get_contacts keeps a short tap for it), up to the next down or lift
+      * otherwise (main.c's gestures read touch.state per poll). */
++#ifdef TOUCH_DRAIN_MOVES_ONLY
++    /* DS5 bridge: rpt_game_running only keeps reports out of the mailbox there */
++    for (unsigned k = 0; r > 0 && k < DRAIN_MAX && touch.state == TOUCH_MOVE; ++k)
++#else
+     for (unsigned k = 0; r > 0 && k < DRAIN_MAX && (rpt_game_running || touch.state == TOUCH_MOVE); ++k)
++#endif
+         if (read_one(0) <= 0) break;
+     /* R84 again at 1, 2, 4, 8.. reports or errors */
+     unsigned n = r > 0 ? touch.reports : r < 0 ? ++touch.errors : 3;

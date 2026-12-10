@@ -1,0 +1,860 @@
+--- a/bt.c
++++ b/bt.c
+@@ -87,20 +87,29 @@
+ #define CID_INTR 0x0042u
+ #define MAX_PKT 300u
+ #define RX_BUDGET 512u          /* bytes per pass */
+-struct bt_state bt;
++/* HCI assigns handle zero to a real link. Keep absence outside the wire range. */
++#define NO_ACL_HANDLE UINT16_MAX
++struct bt_state bt = {.handle=NO_ACL_HANDLE};
+ static uint32_t step_t0;
+ static const uint8_t *patch;    /* next patchram record */
+ static uint16_t patch_op;       /* opcode in flight while patching */
+-static const uint8_t cfg_addr[6] = BT_PAD_ADDR;
++static uint8_t cfg_addr[6] = BT_PAD_ADDR;   /* the configured pad; ds5_nano_set_peer() */
+-static uint8_t ident = 1, found, have_key, key[16];
+-/* round 11: key_addr: whose key; naming: a Remote_Name_Request is out
++#ifdef N31_AUTO_DISCOVER
++static const uint8_t default_target[6]; /* Keep cfg_addr for per-peer settings. */
++#else
++#define default_target cfg_addr
++#endif
++/* A button-initiated search remembers its successful peer for this session. */
++static uint8_t switched_target[6];
++static uint8_t ident = 1, found;
++/* round 11: naming: a Remote_Name_Request is out
+  * (BT_INQ is the inquiry or the names after it); expect: the command the
+  * step waits on (0 after a Disconnect); disc: the handle a Disconnect is
+  * out for (a retry waits for it); retry_t0: when the retry was scheduled
+  * (fix16: or the queued search); queued: a search/page waits for disc's
+  * Disconnection Complete */
+-static uint8_t key_addr[6], naming, queued;
+-static uint16_t expect, disc;
++static uint8_t naming, queued;
++static uint16_t expect, disc=NO_ACL_HANDLE;
+ static uint32_t retry_t0;
+ /* Bluetooth Central: 0 automatic (first gamepad / BT_PAD_ADDR), 1 list
+  * every device, 2 page target */
+@@ -112,9 +121,10 @@
+ /* per channel (0 control, 1 interrupt): remote CID, opened, config done
+  * both ways */
+ static uint16_t remote[2];
++static uint16_t sdp_remote;     /* the pad's channel to our empty SDP server */
+ static uint8_t opened[2], peer_cfg[2], our_cfg[2];
+-/* H4 receive: pkt[0] = type */
+-static uint8_t pkt[MAX_PKT];
++_Alignas(4) static uint8_t rx_storage[MAX_PKT+1]; /* Align the HID state tag at pkt+11. */
++static uint8_t *const pkt=rx_storage+1;
+ static unsigned pos, need, skip, body_known;
+ static uint32_t rxlog[12];      /* first 48 bytes received, for R85 */
+ static uint32_t clk[2];         /* clock 5 kHz, UART divisor (R85) */
+@@ -140,14 +150,91 @@
+ static const uint8_t pmu_regs[3] = {0x52, 0x56, 0x4b};
+ #define I2C(o) (*(volatile uint32_t *)(0x3c900000u + (o)))
+ 
+-static void tx(const uint8_t *p, unsigned n) {
++#include "ds5_link.h"
++#include "hci_trace.h"
++#include "hci_acl.h"
++static struct n31_acl ds5_acl;
++#include "acl_tx.h"
++static struct n31_acl_tx ds5_tx; /* Capacities are set by Read_Buffer_Size before ACL use. */
++static bool ds5_tx_full;
++static uint8_t ds5_uart_frame[9+N31_ACL_DATA];
++static unsigned ds5_uart_pos, ds5_uart_size;
++static void ds5_uart_pump(void) {
++    while (ds5_uart_pos<ds5_uart_size && !(UART(0x18)&0x200u))
++        UART(0x20)=ds5_uart_frame[ds5_uart_pos++];
++    if (ds5_uart_pos==ds5_uart_size && ds5_uart_size) {
++        ds5_uart_pos=ds5_uart_size=0;
++#ifdef N31_INPUT_STATS
++        if (ds5_uart_frame[0]==2) ds5_output_pressure_changed();
++#endif
++    }
++}
++static unsigned cmd_credits;
++static bool switching_enabled;
++static enum { KEEP_PAGE, CANCEL_PAGE, FINISH_PAGE } page_switch;
++static bool check_device_id, cancel_waiting, name_waiting;
++static void did_reset(void);
++static void did_failed(void);
++static void cancel_inquiry(void);
++static void request_name(void);
++static enum { DROP_NONE, DROP_QUEUED, DROP_SENDING } teardown;
++enum search_command { SEARCH_NONE, SEARCH_INQUIRY, SEARCH_PAGE };
++static enum search_command search_waiting;
++static void ds5_service_teardown(void);
++static void ds5_submit_command(uint16_t opcode,const uint8_t *params,unsigned size);
++static void ds5_signal_reset(void);
++static bool ds5_wake_command_buffered(void);
++static void ds5_idle_start(void);
++static bool idle_bonded(void);
++static bool idle_pending, idle_sleeping, idle_channel_closed, incoming_wake;
++#ifdef N31_INPUT_STATS
++static void ds5_set_mode(unsigned mode, uint16_t interval);
++#endif
++#ifdef N31_AFH_CONTROL
++static void afh_link_reset(void);
++#endif
++static void ds5_reset_transport(void) {
++    did_reset();
++    page_switch=KEEP_PAGE;
++    cancel_waiting=name_waiting=false;
++#ifdef N31_INPUT_STATS
++    ds5_set_mode(DS5_MODE_UNKNOWN,0);
++#endif
++#ifdef N31_AFH_CONTROL
++    afh_link_reset();
++#endif
++    idle_pending=idle_sleeping=idle_channel_closed=incoming_wake=false;
++    ds5_signal_reset();
++    ds5_acl.size=0;
++    n31_acl_tx_reset(&ds5_tx);
++    ds5_tx_full=false;
++    if (!ds5_uart_pos && ds5_uart_size && !ds5_wake_command_buffered()) ds5_uart_size=0;
++    ds5_link_reset();
++}
++static void tx_blocking(const uint8_t *p, unsigned n) {
+     while (n--) {
+-        for (unsigned spins = 0; (UART(0x18) & 0x200u) && spins < 100000u; ++spins) {}
++        unsigned spins = 0;
++        while ((UART(0x18) & 0x200u) && spins < 100000u) ++spins;
++        if (UART(0x18) & 0x200u) return;
+         UART(0x20) = *p++;
+     }
+ }
++/* An HCI command cannot interrupt a partially written ACL frame. Normal
++ * game output drains nonblocking from the foreground USB/BT service loop. */
++static void tx(const uint8_t *p,unsigned n) {
++    if (ds5_uart_size) {
++        tx_blocking(ds5_uart_frame+ds5_uart_pos,ds5_uart_size-ds5_uart_pos);
++        ds5_uart_pos=ds5_uart_size=0;
++#ifdef N31_INPUT_STATS
++        ds5_output_pressure_changed();
++#endif
++    }
++    tx_blocking(p,n);
++}
+ static void hci_cmd(uint16_t op, const uint8_t *par, unsigned n) {
+     uint8_t h[4] = {0x01, (uint8_t)op, (uint8_t)(op >> 8), (uint8_t)n};
++    TRACE(TRACE_COMMAND, n, op, par, n);
++    if (cmd_credits) --cmd_credits;
+     expect = op == 0x0406 ? 0 : op;
+     tx(h, 4);
+     tx(par, n);
+@@ -163,19 +248,19 @@
+     hci_cmd(op, c, op == 0x0411 ? 2 : 3);
+ }
+ static void acl_send(uint16_t cid, const uint8_t *p, unsigned n) {
+-    uint8_t h[9] = {0x02, (uint8_t)bt.handle, (uint8_t)(bt.handle >> 8 | 0x20),
+-                    (uint8_t)(n + 4), (uint8_t)((n + 4) >> 8),
+-                    (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)cid, (uint8_t)(cid >> 8)};
+-    tx(h, 9);
+-    tx(p, n);
++    if (!n31_acl_enqueue(&ds5_tx,cid,p,n)) ds5_tx_full=true;
++#ifdef N31_INPUT_STATS
++    else ds5_output_pressure_changed();
++#endif
+ }
+ static void sig(uint8_t code, uint8_t id, const uint8_t *d, unsigned n) {
+     uint8_t p[16];
+     p[0] = code; p[1] = id; p[2] = (uint8_t)n; p[3] = 0;
+     for (unsigned i = 0; i < n && i < 12; ++i) p[4 + i] = d[i];
++    TRACE(TRACE_SIG_TX, code, (unsigned)id << 8 | n, d, n);
+     acl_send(0x0001, p, 4 + n);
+ }
+-static void step(unsigned s) { bt.step = s; step_t0 = USEC; }
++static void step(unsigned s) { bt.step = s; step_t0 = USEC; TRACE(TRACE_STEP, s, bt.phase, 0, 0); }
+ /* round 11: a new phase (bt.h BT_PH_*) restarts the step's deadline */
+ static void phase(unsigned ph) {
+     if (ph != bt.phase) step_t0 = USEC;
+@@ -186,59 +271,112 @@
+     while (k < 6 && a[k] == b[k]) ++k;
+     return k == 6;
+ }
++/* Newest stored key first, following the four-entry Pico BTstack policy.
++ * BSS belongs to this kernel session and survives a radio restart. */
++enum { BOND_CAPACITY = 4 };
++static struct {
++    uint8_t addr[6], key[16];
++} bonds[BOND_CAPACITY];
++static unsigned bond_count;
++
++static unsigned bond_index(const uint8_t *addr) {
++    for (unsigned i = 0; i < bond_count; ++i)
++        if (eq6(bonds[i].addr, addr)) return i;
++    return bond_count;
++}
++static void bond_store(const uint8_t *addr, const uint8_t *key) {
++    unsigned i = bond_index(addr);
++    if (i == BOND_CAPACITY) --i;
++    else if (i == bond_count) ++bond_count;
++    for (; i > 0; --i) bonds[i] = bonds[i - 1];
++    memcpy(bonds[0].addr, addr, 6);
++    memcpy(bonds[0].key, key, 16);
++}
++static bool bond_forget(const uint8_t *addr) {
++    unsigned i = bond_index(addr);
++    if (i == bond_count) return false;
++    for (--bond_count; i < bond_count; ++i) bonds[i] = bonds[i + 1];
++    memset(&bonds[bond_count], 0, sizeof(bonds[0]));
++    return true;
++}
+ static void patch_done(void);
+ static void report(void);
+ /* round 11: no channel state of an earlier link survives a new one */
+ static void link_clear(void) {
++    ds5_reset_transport();
+     found = naming = 0;
+     for (unsigned i = 0; i < 2; ++i) remote[i] = opened[i] = peer_cfg[i] = our_cfg[i] = 0;
+-}
+-static void page(void) {
+-    static const uint8_t c[7] = {0x18, 0xcc, 0x01, 0, 0, 0, 0x01};  /* DM1..DH5, R1, role switch */
+-    link_clear();
+-    addr_cmd(0x0405, bt.peer, c, 7);            /* Create_Connection */
+-    step(BT_CONNECT);
+-    phase(BT_PH_PAGE);
++    sdp_remote = 0;
+ }
+-static void search(void) {
+-    unsigned any = 0;
+-    for (unsigned i = 0; i < 6; ++i) any |= bt.peer[i] = central ? target[i] : cfg_addr[i];
+-    if (central == 1) any = bt_ndev = 0;
+-    if (any) page();
+-    else {
+-        static const uint8_t c[5] = {0x33, 0x8b, 0x9e, 0x08, 0x00};     /* GIAC, 10.24 s */
+-        link_clear();
+-        hci_cmd(0x0401, c, 5);                  /* Inquiry */
++/* The previous H4 frame may outlive its link. Keep the selected peer and
++ * start the new connection deadline only when the radio can accept a byte. */
++static void begin_search(enum search_command command) {
++    if (ds5_uart_size || !cmd_credits || (UART(0x18)&0x200u)) {
++        search_waiting=command;
++        return;
++    }
++    search_waiting=SEARCH_NONE;
++    link_clear();
++    if (command==SEARCH_PAGE) {
++        uint8_t params[13]={0,0,0,0,0,0,0x18,0xcc,1,0,0,0,1};
++        memcpy(params,bt.peer,6);
++        expect=0x0405;
++        ds5_submit_command(expect,params,sizeof(params));
++        step(BT_CONNECT);
++        phase(BT_PH_PAGE);
++    } else {
++        static const uint8_t params[]={0x33,0x8b,0x9e,0x08,0}; /* GIAC, 10.24 s */
++        expect=0x0401;
++        ds5_submit_command(expect,params,sizeof(params));
+         step(BT_INQ);
+         phase(BT_PH_NONE);
+     }
+ }
++static void page(void) { begin_search(SEARCH_PAGE); }
++static void search(void) {
++    check_device_id=false;
++    if (!central) bt_ndev=0;
++    const uint8_t *addr = central ? target : switching_enabled ? switched_target : default_target;
++    unsigned any = 0;
++    for (unsigned i = 0; i < 6; ++i) any |= bt.peer[i] = addr[i];
++    if (central == 1) any = bt_ndev = 0;
++    begin_search(any ? SEARCH_PAGE : SEARCH_INQUIRY);
++}
+ /* round 11, Central's connect: the same target again, twice (1 s, then
+  * 2 s later), after a page / connection / LMP / our own timeout; once
+  * after an authentication or key failure when its cached key was offered
+  * (the key is dropped: the next try pairs afresh). Anything else (refused
+  * security, an L2CAP refusal, the pad's own disconnect) waits for the
+  * user. bt_service starts it, once the Disconnect is done. */
+-static void retry(unsigned status) {
++static void retry(unsigned status, bool lost_bond) {
+     unsigned t = status == 0x04 || status == 0x08 || status == 0x10 || status == 0x22 || status == 0xff;
+-    if ((status == 0x05 || status == 0x06) && have_key && eq6(key_addr, target)) { have_key = 0; t = 1; }
++    if (lost_bond) t = 1;
+     if (t && bt.again < 2) { ++bt.again; bt.waiting = 1; retry_t0 = USEC; }
+ }
+ /* fix16: Disconnect the link, if any; a Disconnect already out keeps its
+  * handle in disc (a call with no link no longer forgets it) */
+ static void drop(void) {
+-    if (bt.handle) { disc = bt.handle; handle_cmd(0x0406, 0x13); }   /* remote user */
+-    bt.handle = 0;
++    search_waiting=SEARCH_NONE;
++    bool disconnect_issued=idle_pending;
++    ds5_reset_transport();
++    if (bt.handle!=NO_ACL_HANDLE) {
++        disc=bt.handle;
++        expect=0;
++        teardown=disconnect_issued ? DROP_NONE : DROP_QUEUED;
++        ds5_service_teardown();
++    }
++    bt.handle = NO_ACL_HANDLE;
+ }
+ /* fix16: never page (or search) while a link's teardown is in flight: the
+  * search is queued and starts from that handle's Disconnection Complete
+  * (event(); bt_service bounds the wait at 5 s, a lost event) */
+ static void search_after_down(void) {
+-    if (!disc) { search(); return; }
++    if (disc==NO_ACL_HANDLE) { search(); return; }
+     queued = 1;
+     retry_t0 = USEC;
+ }
+-static void fail(unsigned status) {
++static void fail_link(unsigned status, bool lost_bond) {
++    did_failed();
+     unsigned was = bt.step;
+     bt.failed = was;
+     bt.status = status;
+@@ -247,13 +385,24 @@
+     bt.pad = (struct bt_pad){0, 0, 0};
+     if (was < BT_INQ) bt.step = BT_ERR;
+     else {
++        bool listen_again=incoming_wake && !lost_bond;
++        if (incoming_wake && lost_bond) {
++            /* A passive reconnect may use an existing bond only. Look for
++             * an explicitly discoverable controller after teardown. */
++            switching_enabled=true;
++            memset(switched_target,0,sizeof(switched_target));
++        }
+         drop();
+         ++bt.retries;
+         step(BT_READY);
+-        if (!central) search_after_down();
+-        else if (central == 2 && was >= BT_CONNECT && was <= BT_HID) retry(status);
++        if (listen_again) { idle_sleeping=true; retry_t0=USEC; }
++        else if (!central) search_after_down();
++        else if (central == 2 && was >= BT_CONNECT && was <= BT_HID) retry(status,lost_bond);
+     }
+     report();
++}
++static void fail(unsigned status) {
++    fail_link(status,false);
+ }
+ static void l2cap_connect(unsigned ch) {
+     uint16_t psm = ch ? 0x13 : 0x11, scid = ch ? CID_INTR : CID_CTRL;
+@@ -280,17 +429,29 @@
+     }
+     if (bt.step == BT_INTR && peer_cfg[1] && our_cfg[1]) {
+         step(BT_HID);
++        if (switching_enabled && !central) memcpy(switched_target,bt.peer,sizeof(switched_target));
++        uint32_t rgb=0xffd700; /* Pico connection colour */
++#ifdef DS5_TEST_RGB
++        if (eq6(bt.peer,cfg_addr)) rgb=DS5_TEST_RGB;
++#endif
++        ds5_link_hid_opened(rgb);
++        ds5_idle_start();
++        incoming_wake=false;
+         bt.again = 0;                           /* a later link loss may retry again */
+         bt.fphase = bt.failed = bt.status = 0;  /* fix16: no stale failure after success */
+         report();
+     }
+ }
++#include "device_id.inc"
++#include "sdp_server.inc"
+ static void signalling(const uint8_t *p, unsigned len) {
+     while (len >= 4) {
+         uint8_t code = p[0], id = p[1];
+         unsigned n = p[2] | p[3] << 8;
+         const uint8_t *d = p + 4;
+-        if (n > len - 4) n = len - 4;
++        if (n > len - 4) return;
++        TRACE(TRACE_SIG_RX, code, (unsigned)id << 8 | n, d, n);
++        if (did.stage && did_signalling(code,id,d,n)) { p+=4+n; len-=4+n; continue; }
+         if (code == 0x02 && n >= 4) {           /* the pad opens a channel */
+             unsigned psm = d[0] | d[1] << 8;
+             int ch = psm == 0x11 ? 0 : psm == 0x13 ? 1 : -1;
+@@ -301,7 +462,7 @@
+                 remote[ch] = (uint16_t)(d[2] | d[3] << 8);
+                 opened[ch] = 1;
+                 config_req((unsigned)ch);
+-            }
++            } else if (ch < 0) sdp_server_connect(psm, id, d);
+         } else if (code == 0x03 && n >= 8) {    /* Connection Response */
+             int ch = channel((uint16_t)(d[2] | d[3] << 8));
+             unsigned result = d[4] | d[5] << 8;
+@@ -309,9 +470,20 @@
+                 remote[ch] = (uint16_t)(d[0] | d[1] << 8);
+                 config_req((unsigned)ch);
+             } else if (ch >= 0 && result != 1) fail(0x100u | result);   /* 0x1xx: L2CAP */
++        } else if (code == 0x04 && n >= 4 && sdp_server_config(id, d)) {
+         } else if (code == 0x04 && n >= 4) {    /* peer's Config Request */
+             int ch = channel((uint16_t)(d[0] | d[1] << 8));
+             if (ch >= 0 && remote[ch]) {
++                if (ch==1) {
++                    for (unsigned at=4;at+2<=n;) {
++                        unsigned type=d[at]&0x7f, bytes=d[at+1];
++                        at+=2;
++                        if (bytes>n-at) break;
++                        if (type==1 && bytes==2)
++                            ds5_link_mtu(d[at]|((unsigned)d[at+1]<<8));
++                        at+=bytes;
++                    }
++                }
+                 uint8_t r[6] = {(uint8_t)remote[ch], (uint8_t)(remote[ch] >> 8), 0, 0, 0, 0};
+                 sig(0x05, id, r, 6);
+                 peer_cfg[ch] = 1;
+@@ -323,9 +495,12 @@
+                 our_cfg[ch] = 1;
+                 channel_progress();
+             }
++        } else if (code == 0x06 && n >= 4 && sdp_server_disconnect(id, d)) {
+         } else if (code == 0x06 && n >= 4) {    /* Disconnection Request */
+             sig(0x07, id, d, 4);
+-            if (bt.step == BT_HID) fail(0x16);
++            if (idle_pending || (bt.step==BT_HID && idle_bonded() && ds5_link_product()))
++                idle_channel_closed=true;
++            else if (bt.step == BT_HID) fail(0x16);
+         } else if (code == 0x0a && n >= 2) {    /* Information Request */
+             uint8_t r[4] = {d[0], d[1], 1, 0};  /* not supported */
+             sig(0x0b, id, r, 4);
+@@ -367,15 +542,7 @@
+     bt.pad.buttons = btn;
+     ++bt.reports;
+ }
+-static void acl(const uint8_t *p, unsigned n) {
+-    ++bt.acl;
+-    if (n < 9 || !bt.handle || ((p[1] | p[2] << 8) & 0xfff) != bt.handle) return;
+-    unsigned len = p[5] | p[6] << 8, cid = p[7] | p[8] << 8;
+-    if (len > n - 9) len = n - 9;
+-    const uint8_t *d = p + 9;
+-    if (cid == 0x0001) signalling(d, len);
+-    else if (cid == CID_INTR && bt.step == BT_HID && len >= 7 && d[0] == 0xa1) hid_report(d, len);
+-}
++#include "bluetooth_ds5.inc"
+ /* "AA:BB:CC:DD:EE:FF" (display order) + NUL: 18 bytes */
+ static void addr_text(char *t, const uint8_t *a) {
+     static const char hx[] = "0123456789ABCDEF";
+@@ -409,6 +576,7 @@
+     addr_text(t, a);
+     return t;
+ }
++#include "discovery.inc"
+ /* after the inquiry: one Remote_Name_Request at a time, then ready;
+  * round 11: a connect chosen meanwhile (found) pages instead, so no name
+  * request starts after it */
+@@ -417,26 +585,151 @@
+     if (found) { page(); return; }
+     for (unsigned i = 0; i < bt_ndev; ++i)
+         if (!bt_devs[i].named) {
+-            static const uint8_t c[4] = {0x01, 0, 0, 0};   /* R1, clock offset unknown */
+-            bt_devs[i].named = 2;
+-            addr_cmd(0x0419, bt_devs[i].addr, c, 4);
+-            naming = 1;
+-            step(BT_INQ);
++            bt_devs[i].named=2;
++            naming=i+1;
++            name_waiting=true;
++            request_name();
+             return;
+         }
+-    step(BT_READY);
++    if (central) step(BT_READY); else search();
+ }
++static uint32_t uart_khz(void);
+ static void event(const uint8_t *p, unsigned n) {
+     ++bt.events;
+     if (n < 3) return;
+     unsigned code = p[1];
++#ifdef N31_INPUT_STATS
++    if (code==0x05) {
++        uint32_t idle=tusb_time_millis_api()-trace_acl_ms;
++        TRACE(TRACE_ACL_IDLE, 0, idle>0xffffu ? 0xffffu : idle, 0, 0);
++    }
++    if (code!=0x13) TRACE(TRACE_EVENT, code, n-3, p+3, n-3);
++#endif
++#ifdef N31_INPUT_STATS
++    if (code==0x14) { ds5_mode_event(p,n); return; }
++#endif
++    if (code==0x0e && n>=6) {
++        cmd_credits=p[3];
++        unsigned op=p[4]|(p[5]<<8);
++        if (op==WRITE_SCAN_ENABLE && n>=7) { ds5_wake_scan_complete(p[6]); return; }
++        if (ds5_page_setup_reply(op,true)) return;
++#ifdef N31_AFH_CONTROL
++        if (op==AFH_READ || op==AFH_WRITE) {
++            afh_complete(op,n>=7 ? p[6] : AFH_UNKNOWN,n==8 ? p[7] : AFH_UNKNOWN);
++            return;
++        }
++        if (op==0x0c03 && n>=7 && !p[6]) afh_controller_reset();
++#endif
++        if (op==0x1009) { ds5_serial_complete(p,n); return; }
++        if (op==0x1405) { ds5_signal_complete(p,n); return; }
++        if (op==0x0c03 && n>=7 && !p[6]) {
++            signal_pending=serial_pending=false;
++            memset(&wake,0,sizeof(wake));
++        }
++    } else if (code==0x0f && n>=7) {
++        cmd_credits=p[4];
++        unsigned op=p[5]|(p[6]<<8);
++        if (ds5_page_setup_reply(op,p[3]!=0)) return;
++#ifdef N31_AFH_CONTROL
++        if (op==AFH_READ || op==AFH_WRITE) {
++            if (p[3]) afh_complete(op,p[3],AFH_UNKNOWN);
++            return;
++        }
++#endif
++        if (op==WRITE_SCAN_ENABLE && p[3]) { ds5_wake_scan_complete(p[3]); return; }
++        if ((p[5]|(p[6]<<8))==0x0406 && idle_pending && p[3]) {
++            ds5_idle_refused();
++            return;
++        }
++        if ((p[5]|(p[6]<<8))==0x1009) {
++            if (p[3]) serial_pending=false;
++            return;
++        }
++        if ((p[5]|(p[6]<<8))==0x1405) {
++            if (p[3]) signal_pending=false;
++            return;
++        }
++    }
++    if (code==0x04 && n==13 && idle_sleeping && bt.step==BT_READY &&
++        (wake.scanning || wake.scan_pending) && p[12]==1 && (p[10]&0x1f)==5 &&
++        !wake.manual && !wake.incoming && wake_allowed(p+3)) {
++        memcpy(wake.incoming_addr,p+3,6);
++        wake.incoming=true;
++        return;
++    }
++    /* This is a bonded reconnect. A fresh SSP exchange requires explicit pairing. */
++    if (incoming_wake && n>=9 && (code==0x31 || code==0x33) && eq6(p+3,bt.peer) && !wake_unbonded(p+3)) {
++        fail(0x05);
++        return;
++    }
++    if (code==0x05 && n>=7 && ((p[4]|(p[5]<<8))&0xfff)==bt.handle) {
++        if (p[3]) { if (idle_pending) ds5_idle_refused(); return; }
++        bool bonded_loss=bt.step==BT_HID && idle_bonded() &&
++            (p[6]==0x08 || p[6]==0x13 || p[6]==0x14 || p[6]==0x15 || p[6]==0x22);
++        if (idle_pending || idle_channel_closed || bonded_loss) {
++            bt.handle=NO_ACL_HANDLE; /* The controller has completed this disconnect. */
++            bt_disconnect();
++            wake.incoming=wake.manual=false;
++            idle_sleeping=true;
++            return;
++        }
++    }
++    if (code==0x13 && n>=4 && n==4u+4u*p[3]) {
++        for (unsigned i=4;i<n;i+=4) {
++            unsigned handle=p[i]|((p[i+1]&15u)<<8);
++            unsigned count=p[i+2]|((unsigned)p[i+3]<<8);
++            if (handle==bt.handle) {
++#ifdef N31_INPUT_STATS
++                ++ds5_output_counters.completion_events;
++                ds5_output_counters.credits_returned+=count<ds5_tx.flight ? count : ds5_tx.flight;
++#endif
++                n31_acl_completed(&ds5_tx,count);
++#ifdef N31_INPUT_STATS
++                ds5_output_pressure_changed();
++#endif
++            }
++        }
++        return;
++    }
+     const uint8_t *a = p + 3;                   /* BD_ADDR of the pairing events */
+     if (code == 0x0e && n >= 7) {               /* Command Complete */
+         unsigned op = p[4] | p[5] << 8, status = p[6];
++        if (op==0x0c45 && expect==op && bt.step==BT_SSP) {
++            if (unbonded_wake() && !central && !bond_count) ds5_boot_listen();
++            else search();
++            return;
++        }
+         if (op == 0x0402) {                     /* Inquiry_Cancel: any status (the */
+             if (bt.step == BT_INQ && found) page();   /* inquiry may have just ended) */
+             return;
+         }
++#ifdef N31_FAST_UART
++        if (op==0xfc18 && expect==op && bt.step==BT_VER) {
++            if (!status) {
++                UART(0x28)=clk[1]=0;        /* 24 MHz / 16 = 1.5 Mbaud */
++                UART(0x2c)=0;
++            }
++            hci_cmd(0x1005,0,0);
++            return;
++        }
++#endif
++        if (op==0x1005 && bt.step==BT_VER && expect==op) {
++            unsigned mtu=0, limit=0;
++            if (!status && n>=14) {
++                mtu=p[7]|((unsigned)p[8]<<8);
++                limit=p[10]|((unsigned)p[11]<<8);
++            }
++            n31_acl_limits(&ds5_tx,mtu,limit);
++#ifdef N31_INPUT_STATS
++            ds5_output_pressure_changed();
++#endif
++            /* round 11: every classic event (BTstack's mask), SSP's too */
++            static const uint8_t mask[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f};
++            hci_cmd(0x0c01, mask, 8);           /* Set_Event_Mask */
++            step(BT_SSP);
++            phase(BT_PH_MASK);
++            return;
++        }
+         if (status) {                           /* only the command waited on fails */
+             if (op == (bt.step == BT_PATCH ? patch_op : expect)) fail(status);
+             return;
+@@ -480,56 +773,68 @@
+             bt.mfr = (uint16_t)(p[11] | p[12] << 8);
+             bt.lmp_sub = (uint16_t)(p[13] | p[14] << 8);
+             bt.have_ver = 1;
+-            /* round 11: every classic event (BTstack's mask), SSP's too */
+-            static const uint8_t mask[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f};
+-            hci_cmd(0x0c01, mask, 8);           /* Set_Event_Mask */
+-            step(BT_SSP);
+-            phase(BT_PH_MASK);
++#ifdef N31_FAST_UART
++            if (bt.mfr==15 && (bt.lmp_sub==0x4204 || bt.patched==1) && uart_khz()==24000) {
++                static const uint8_t rate[]={0,0,0x60,0xe3,0x16,0}; /* 1500000 little endian */
++                hci_cmd(0xfc18,rate,sizeof(rate));
++            } else
++#endif
++                hci_cmd(0x1005, 0, 0);      /* Read_Buffer_Size */
+         } else if (op == 0x0c01 && bt.step == BT_SSP) {
+             static const uint8_t on = 1;
+             hci_cmd(0x0c56, &on, 1);            /* Write_Simple_Pairing_Mode */
+             phase(BT_PH_NONE);
+             step(BT_SSP);
+-        } else if (op == 0x0c56 && bt.step == BT_SSP && !bt.phase) search();
++        } else if (op == 0x0c56 && bt.step == BT_SSP && !bt.phase) {
++            const uint8_t mode=2; /* Also enable name-bearing results for later button searches. */
++            hci_cmd(0x0c45,&mode,1);
++        }
+     } else if (code == 0x0f && n >= 7) {        /* Command Status */
+         unsigned op = p[5] | p[6] << 8;
+-        if (p[3] && op == 0x0419 && bt.step == BT_INQ) next_name();   /* no name: the next */
++        if (p[3] && op == 0x0419 && bt.step == BT_INQ && naming && !name_waiting) next_name();   /* no name: the next */
+         else if (p[3] && op == expect) fail(p[3]);
+-    } else if ((code == 0x02 || code == 0x22 || code == 0x2f) && n >= 16 &&
+-               bt.step == BT_INQ && !found) {   /* Inquiry Result (std / RSSI / EIR) */
+-        if (central) {
+-            struct bt_dev *d = dev_add(p + 4, p + (code == 0x02 ? 13 : 12));
+-            /* EIR: elements len, type, data; 08/09 = short/complete name */
+-            for (unsigned k = 18; d && code == 0x2f && k + 2 < n && p[k]; k += p[k] + 1u)
+-                if ((p[k + 1] | 1) == 9) { set_name(d, p + k + 2, p[k] - 1u); break; }
+-        } else if ((p[code == 0x02 ? 14 : 13] & 0x1f) == 0x05) {   /* CoD major: peripheral */
+-            for (unsigned i = 0; i < 6; ++i) bt.peer[i] = p[4 + i];
+-            found = 1;
+-            hci_cmd(0x0402, 0, 0);              /* Inquiry_Cancel, then connect */
++    } else if ((code == 0x02 || code == 0x22 || code == 0x2f) && n>=4 && bt.step==BT_INQ && !found && !naming) {
++        inquiry_results(p,n);
++    } else if (code==0x01 && n==4 && bt.step==BT_INQ) {
++        if (!found && !naming) next_name();
++        else if (cancel_waiting) { cancel_waiting=false; page(); }
++    } else if (code==0x07 && n>=10 && bt.step==BT_INQ && naming && !name_waiting &&
++               eq6(p+4,bt_devs[naming-1].addr)) {
++        struct bt_dev *d=&bt_devs[naming-1];
++        if (!p[3]) {
++            set_name(d,p+10,n-10);
++            if (!central) discovery_select(d->addr,d->cod,p+10,n-10);
+         }
+-    } else if (code == 0x01 && bt.step == BT_INQ && !found) {
+-        if (central) next_name(); else search();   /* Inquiry Complete, nothing: again */
+-    } else if (code == 0x07 && n >= 10 && bt.step == BT_INQ) {
+-        struct bt_dev *d = dev_add(p + 4, 0);  /* Remote_Name_Request_Complete */
+-        if (d && !p[3]) set_name(d, p + 10, n - 10);
+         next_name();
+-    } else if (code == 0x03 && n >= 12 && bt.step == BT_CONNECT && eq6(p + 6, bt.peer)) {
++    } else if (code == 0x03 && n >= 12 && bt.step == BT_CONNECT && !did.stage && eq6(p + 6, bt.peer)) {
+         if (p[3]) { fail(p[3]); return; }       /* Connection Complete */
+-        bt.handle = (uint16_t)((p[4] | p[5] << 8) & 0xfff);
++        unsigned handle = (p[4] | p[5] << 8) & 0xfff;
++        if (handle>0x0eff) { fail(0xfd); return; }
++        bt.handle = (uint16_t)handle;
++#ifdef N31_INPUT_STATS
++        ds5_set_mode(0,0); /* A new ACL connection starts in Active mode. */
++#endif
++        if (page_switch) {
++            /* The old page won the race with the operator. Release its ACL
++             * before starting the requested inquiry; never open HID for it. */
++            bt_disconnect();
++            search_after_down();
++            return;
++        }
++        if (check_device_id) { check_device_id=false; did_connect(); return; }
+         handle_cmd(0x0411, 0);                  /* Authentication_Requested */
+         step(BT_AUTH);
+         phase(BT_PH_KEY);
+     } else if ((code == 0x17 || code == 0x18 || code == 0x31 || code == 0x33) && n >= 9 &&
+-               eq6(a, bt.peer) && bt.step - BT_CONNECT <= BT_HID - BT_CONNECT) {
++               !check_device_id && !did.stage && !page_switch && eq6(a, bt.peer) && bt.step - BT_CONNECT <= BT_HID - BT_CONNECT) {
+         /* the pairing events, the pad's only (round 11) */
+         if (code == 0x17) {                     /* Link_Key_Request */
+             phase(BT_PH_KEY);
+-            if (have_key && eq6(key_addr, a)) addr_cmd(0x040b, a, key, 16);
++            unsigned i = bond_index(a);
++            if (i < bond_count) addr_cmd(0x040b, a, bonds[i].key, 16);
+             else addr_cmd(0x040c, a, 0, 0);
+-        } else if (code == 0x18 && n >= 25) {   /* Link_Key_Notification */
+-            for (unsigned i = 0; i < 16; ++i) key[i] = p[9 + i];
+-            for (unsigned i = 0; i < 6; ++i) key_addr[i] = a[i];
+-            have_key = 1;
++        } else if (code == 0x18 && n == 26) {   /* Link_Key_Notification */
++            bond_store(a, p + 9);
+         } else if (code == 0x31) {              /* IO_Capability_Request */
+             static const uint8_t c[3] = {0x03, 0x00, 0x04};  /* NoInputNoOutput, no OOB, bonding */
+             phase(BT_PH_IO);
+@@ -541,11 +846,17 @@
+     } else if (code == 0x36 && n >= 10 && eq6(p + 4, bt.peer) && bt.step == BT_AUTH) {
+         if (p[3]) { fail(p[3]); return; }       /* Simple_Pairing_Complete */
+         phase(BT_PH_AUTH);
+-    } else if ((code == 0x05 || code == 0x06 || code == 0x08) && n >= 6 && bt.handle &&
++    } else if ((code == 0x05 || code == 0x06 || code == 0x08) && n >= 6 &&
+                ((p[4] | p[5] << 8) & 0xfff) == bt.handle) {
+         /* the link events, its handle's only */
+         if (code == 0x06 && bt.step == BT_AUTH) {
+-            if (p[3]) { fail(p[3]); return; }   /* Authentication_Complete */
++            if (p[3]) {
++                /* Only Authentication Complete for this handle establishes
++                 * that the controller rejected or no longer has this key. */
++                bool lost_bond=(p[3]==0x05 || p[3]==0x06) && bond_forget(bt.peer);
++                fail_link(p[3],lost_bond);
++                return;
++            }
+             handle_cmd(0x0413, 1);              /* Set_Connection_Encryption on */
+             phase(BT_PH_ENCRYPT);
+         } else if (code == 0x08 && n >= 7 && bt.step == BT_AUTH) {
+@@ -554,33 +865,42 @@
+             phase(remote[0] ? BT_PH_CTRL_CFG : BT_PH_CTRL);   /* the pad may have opened it */
+             channel_progress();                 /* or configured both already */
+         } else if (code == 0x05 && n >= 7) {    /* Disconnection Complete */
+-            bt.handle = 0;
++            bt.handle = NO_ACL_HANDLE;
+             fail(p[6]);
+         }
+     }
+-    if (code == 0x05 && n >= 7 && ((p[4] | p[5] << 8) & 0xfff) == disc) {   /* ours is done */
+-        disc = 0;
++    if (code == 0x05 && n >= 7 && !p[3] && ((p[4] | p[5] << 8) & 0xfff) == disc) {   /* ours is done */
++        teardown=DROP_NONE;
++        disc = NO_ACL_HANDLE;
+         if (queued && bt.step == BT_READY) { queued = 0; search(); }        /* fix16 */
+     }
++}
++static void rx_boundary(void) {
++    if (!body_known) {                          /* header in: add the body */
++        body_known = 1;
++        unsigned body = pkt[0] == 0x04 ? pkt[2] : (unsigned)(pkt[3] | pkt[4] << 8);
++        if (need + body > MAX_PKT) { skip = body; body_known = pos = 0; ++bt.dropped; return; }
++        need += body;
++        if (body) return;
++    }
++    if (pkt[0] == 0x04) event(pkt, pos); else acl(pkt, pos);
++    body_known = pos = 0;
+ }
+ static void rx_byte(uint8_t b) {
+     if (skip) { --skip; return; }
+     if (!pos) {
+         if (b != 0x02 && b != 0x04) { ++bt.dropped; return; }
+         need = b == 0x04 ? 3 : 5;
+-        body_known = 0;
++#ifdef N31_INPUT_STATS
++        if (b==2) {
++            ds5_acl.h4_start.us=USEC;
++            ds5_acl.h4_start.ms=tusb_time_millis_api();
++        }
++#endif
+     }
+     pkt[pos++] = b;
+     if (pos < need) return;
+-    if (!body_known) {                          /* header in: add the body */
+-        body_known = 1;
+-        unsigned body = pkt[0] == 0x04 ? pkt[2] : (unsigned)(pkt[3] | pkt[4] << 8);
+-        if (need + body > MAX_PKT) { skip = body; pos = 0; ++bt.dropped; return; }
+-        need += body;
+-        if (body) return;
+-    }
+-    if (pkt[0] == 0x04) event(pkt, pos); else acl(pkt, pos);
+-    pos = 0;
++    rx_boundary();
+ }
+ /* "clock 5" (0x0842a1c0): CLKCON +0x10 source [29:28] 0 = 24 MHz, 1/2 =
+  * PLL at +0x20/+0x24, / ([19:16]+1)*([23:20]+1); the device runs it from
+@@ -867,17 +1187,29 @@
+ static void reset_cmd(void) {
+     unsigned spins = 0;
+     while ((UART(0x10) & 1) && spins++ < 65536u) (void)UART(0x24);
+-    pos = skip = 0;
++    body_known = pos = skip = 0;
+     ++bt.tries;
+     hci_cmd(0x0c03, 0, 0);                      /* Reset */
+     step(BT_RESET);
+ }
+ void bt_start(void) {
++    switching_enabled=false;
++    page_switch=KEEP_PAGE;
++    cmd_credits=0;
++    n31_acl_limits(&ds5_tx,27,1);
++    check_device_id=false;
++    did_reset();
++    teardown=DROP_NONE;
++    search_waiting=SEARCH_NONE;
++    memset(&wake,0,sizeof(wake));
++    idle_sleeping=incoming_wake=false;
++    signal_pending=serial_pending=false;
++    ds5_uart_pos=ds5_uart_size=0;
+     for (unsigned i = 0; i < sizeof bt / 4; ++i) ((uint32_t *)&bt)[i] = 0;
+     for (unsigned i = 0; i < BUS_N; ++i) bus[i] = 0;
+-    have_key = 0;
+     xfers = 0;
+-    disc = queued = 0;                          /* a new controller: no teardown in flight */
++    bt.handle = disc = NO_ACL_HANDLE;
++    queued = 0;                          /* a new controller: no teardown in flight */
+     unsigned e = power_up();
+     if (e) {                                    /* "ERR ERR pmu Ex": no HCI */
+         bt.failed = BT_PMU;
+@@ -890,22 +1222,43 @@
+ }
+ void bt_service(void) {
+     if (bt.step == BT_OFF || bt.step == BT_ERR || bt.step == BT_RAW) return;
+-    for (unsigned n = 0; n < RX_BUDGET && (UART(0x10) & 1); ++n) {
++    for (unsigned n = 0; n < RX_BUDGET && (UART(0x10) & 1);) {
++        /* After the type byte, need bounds the current header or body. */
++        if (pos && bt.rxn>=sizeof rxlog && bt.rxn<=UINT32_MAX-RX_BUDGET) {
++            uint8_t *start=pkt+pos, *out=start;
++            unsigned count=need-pos;
++            if (count>RX_BUDGET-n) count=RX_BUDGET-n;
++            uint8_t *end=start+count;
++            do {
++                *out++=(uint8_t)UART(0x24);
++            } while (out!=end && (UART(0x10)&1));
++            unsigned consumed=(unsigned)(out-start);
++            n+=consumed;
++            bt.rxn+=consumed;
++            pos+=consumed;
++            if (pos!=need) break; /* FIFO empty or budget exhausted. */
++            rx_boundary();
++            continue;
++        }
++        ++n;
+         uint8_t b = (uint8_t)UART(0x24);
+         if (bt.rxn < sizeof rxlog) ((uint8_t *)rxlog)[bt.rxn] = b;
+         ++bt.rxn;
+         rx_byte(b);
+     }
++    /* A fully open HID link has no pairing or recovery deadlines below. */
++    if (bt.step==BT_HID) return;
+     uint32_t w = USEC - retry_t0;
+     /* round 11: a scheduled retry pages the same target, once the
+      * Disconnect is done (5 s at most); fix16: so does a queued search
+      * whose Disconnection Complete never came. Nothing else this pass:
+      * the deadline below would still see the old step's t0 and fail the
+      * fresh page at once (fix16, it did) */
+-    if (bt.step == BT_READY && ((bt.waiting && w >= bt.again * 1000000u && (!disc || w >= 5000000u)) ||
++    if (teardown || search_waiting || (disc!=NO_ACL_HANDLE && ds5_uart_size)) return;
++    if (bt.step == BT_READY && ((bt.waiting && w >= bt.again * 1000000u && (disc==NO_ACL_HANDLE || w >= 5000000u)) ||
+                                 (queued && w >= 5000000u))) {
+         bt.waiting = queued = 0;
+-        disc = 0;
++        disc = NO_ACL_HANDLE;
+         search();
+         return;
+     }
+@@ -957,11 +1310,9 @@
+     } else if (bt.step >= BT_HID) { bt_disconnect(); search_after_down(); }   /* fix16 */
+ }
+ void bt_scan(void) { central_go(1); }
+-/* round 11: a new target drops the other pad's key; the retry budget
+- * starts again */
++/* Each explicit connection gets a fresh retry budget. */
+ void bt_connect(const uint8_t *a) {
+     for (unsigned i = 0; i < 6; ++i) target[i] = a[i];
+-    if (!eq6(a, key_addr)) have_key = 0;
+     bt.again = 0;
+     central_go(2);
+ }

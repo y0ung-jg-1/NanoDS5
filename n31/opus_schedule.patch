@@ -1,0 +1,156 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -764,2 +764,7 @@
+   endif()
+ endif()
++
++# Keep the complete firmware under its 256 KiB initialized-image limit.
++set_property(SOURCE celt/kiss_fft.c celt/mdct.c celt/pitch.c celt/celt_lpc.c
++             celt/vq.c celt/bands.c APPEND PROPERTY COMPILE_OPTIONS -O3)
++set_property(SOURCE src/opus_encoder.c celt/celt.c celt/celt_encoder.c celt/celt_decoder.c APPEND PROPERTY COMPILE_OPTIONS -O2)
+--- a/celt/mathops.h
++++ b/celt/mathops.h
+@@ -83,4 +83,6 @@
+
+
++extern void n31_codec_checkpoint(void);
++
+ #ifndef OVERRIDE_CELT_MAXABS16
+ static OPUS_INLINE opus_val32 celt_maxabs16(const opus_val16 *x, int len)
+@@ -91,4 +93,5 @@
+    for (i=0;i<len;i++)
+    {
++      if ((i & 127) == 0) n31_codec_checkpoint();
+       maxval = MAX16(maxval, x[i]);
+       minval = MIN16(minval, x[i]);
+--- a/celt/kiss_fft.c
++++ b/celt/kiss_fft.c
+@@ -151,4 +151,5 @@
+          for (j=0;j<m;j++)
+          {
++            if ((j & 31) == 0) n31_codec_checkpoint();
+             C_MUL(scratch[0],Fout[m] , *tw1 );
+             C_MUL(scratch[1],Fout[m2] , *tw2 );
+@@ -209,4 +210,5 @@
+       do {
+
++         if ((k & 31) == 0) n31_codec_checkpoint();
+          C_MUL(scratch[1],Fout[m] , *tw1);
+          C_MUL(scratch[2],Fout[m2] , *tw2);
+@@ -275,4 +277,5 @@
+       /* For non-custom modes, m is guaranteed to be a multiple of 4. */
+       for ( u=0; u<m; ++u ) {
++         if ((u & 15) == 0) n31_codec_checkpoint();
+          scratch[0] = *Fout0;
+
+@@ -554,4 +557,5 @@
+       }
+    }
++   n31_codec_checkpoint();
+ }
+ #endif /* OVERRIDE_fft_downshift */
+@@ -583,4 +587,5 @@
+     for (i=L-1;i>=0;i--)
+     {
++       n31_codec_checkpoint();
+        if (i!=0)
+           m2 = st->factors[2*i-1];
+@@ -611,4 +616,5 @@
+     }
+     fft_downshift(fout, st->nfft, &downshift, downshift);
++    n31_codec_checkpoint();
+ }
+
+--- a/celt/mdct.c
++++ b/celt/mdct.c
+@@ -193,4 +193,5 @@
+       }
+    }
++   n31_codec_checkpoint();
+    /* Pre-rotation */
+    {
+@@ -369,4 +370,5 @@
+    }
+
++   n31_codec_checkpoint();
+    /* Mirror on both sides for TDAC */
+    {
+--- a/celt/bands.c
++++ b/celt/bands.c
+@@ -106,4 +106,5 @@
+          opus_val32 sum = 0;
+
++         if ((i & 3) == 0) n31_codec_checkpoint();
+          maxval = celt_maxabs32(&X[c*N+(eBands[i]<<LM)], (eBands[i+1]-eBands[i])<<LM);
+          if (maxval > 0)
+@@ -133,4 +134,5 @@
+          opus_val32 E;
+          opus_val32 g;
++         if ((i & 3) == 0) n31_codec_checkpoint();
+          E = bandE[i+c*m->nbEBands];
+          /* For very low energies, we need this to make sure not to prevent energy rounding from
+--- a/celt/celt_encoder.c
++++ b/celt/celt_encoder.c
+@@ -572,4 +572,5 @@
+       {
+          celt_sig x;
++         if ((i & 127) == 0) n31_codec_checkpoint();
+          x = RES2SIG(pcmp[CC*i]);
+          /* Apply pre-emphasis */
+@@ -1376,5 +1377,7 @@
+    }
+ #ifdef FIXED_POINT
++   n31_codec_checkpoint();
+    normalize_tone_input(x, N);
++   n31_codec_checkpoint();
+ #endif
+    fail = tone_lpc(x, N, delay, lpc);
+--- a/celt/celt_decoder.c
++++ b/celt/celt_decoder.c
+@@ -386,4 +386,5 @@
+                m = MULT16_32_Q15(coef0, tmp);
+                y[j*C] = SIG2RES(tmp);
++               if ((j & 127) == 0) n31_codec_checkpoint();
+             }
+          }
+--- a/celt/celt.c
++++ b/celt/celt.c
+@@ -175,4 +175,5 @@
+    for (i=0;i<N;i++)
+    {
++      if ((i & 63) == 0) n31_codec_checkpoint();
+       x0=x[i-T+2];
+       y[i] = x[i]
+@@ -281,4 +282,5 @@
+    {
+       celt_coef f;
++      if ((i & 63) == 0) n31_codec_checkpoint();
+       x0=x[i-T1+2];
+       f = MULT_COEF(window[i],window[i]);
+@@ -309,4 +311,5 @@
+    }
+
++   n31_codec_checkpoint();
+    /* Compute the part with the constant filter. */
+    comb_filter_const(y+i, x+i, T1, N-i, g10, g11, g12, arch);
+--- a/src/opus_encoder.c
++++ b/src/opus_encoder.c
+@@ -1090,4 +1090,5 @@
+    sample_max = RES2INT16(celt_maxabs_res(pcm, len));
+
++   n31_codec_checkpoint();
+    /* Compute the right shift required in the MAC to avoid an overflow */
+    max_shift = celt_ilog2(len);
+@@ -1098,4 +1099,5 @@
+       energy += SHR32(MULT16_16(RES2INT16(pcm[i]), RES2INT16(pcm[i])), shift);
+
++   n31_codec_checkpoint();
+    /* Normalize energy by the frame size and left-shift back to the original position */
+    energy /= len;
+--- a/celt/arch.h
++++ b/celt/arch.h
+@@ -59 +59,3 @@
+-#define CELT_FATAL(str) celt_fatal(str, __FILE__, __LINE__)
++/* NanoOS aborts via the board fault handler. It has no stderr and the
++   override ignores these arguments. Keep the checks and omit their strings. */
++#define CELT_FATAL(str) celt_fatal(0, 0, 0)

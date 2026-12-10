@@ -1,0 +1,91 @@
+--- a/input.c
++++ b/input.c
+@@ -98,11 +98,14 @@
+  * bit13, is the STOP wait's). Never IICCON bit4 (the classic Samsung
+  * pending flag): it ended waits early on a stale bit and the device then
+  * "read" the address byte 0xE7 as data (BT round 2). bt.c i2c_byte too. */
++#include "home_poll.inc"
+ static COLD int byte_done(void) {   /* 4 callers */
++    home_checkpoint();
+     uint32_t t0 = USEC;
+     for (uint32_t polls = 0; polls < I2C_BYTE_US * 64u; ++polls) {
+         if ((I2C(0x20) & I2C_BYTE_DONE) || !(I2C(0x04) & 0x20u)) return 1;
+         if (USEC - t0 >= I2C_BYTE_US) break;
++        home_checkpoint();
+     }
+     ++input_debug.to_byte;
+     return 0;
+@@ -139,11 +142,13 @@
+     unsigned n = stops_lost >= 4 ? 1 : I2C_STOP_US / 1000u, done = 0;
+     I2C(0x20) = I2C_STOP_DONE;
+     I2C(0x00) |= 0x2000u;
++    home_checkpoint();
+     while (n-- && !done) {
+         I2C(0x04) = mode;
+         resume();
+         uint32_t t0 = USEC, spins = 0;
+-        while (!(done = stop_done()) && USEC - t0 < 1000u && ++spins < 1000u * 64u) ;
++        while (!(done = stop_done()) && USEC - t0 < 1000u && ++spins < 1000u * 64u)
++            home_checkpoint();
+     }
+     if (!done) {
+         ++input_debug.to_stop;
+@@ -159,18 +164,22 @@
+ }
+ static uint32_t *start_log;
+ static COLD int start(unsigned mode, unsigned addr) {
++    home_checkpoint();
+     delay_us(I2C_GAP_US);
+     /* bus free = IICSTAT bit5 clear; it never cleared on the device */
+     uint32_t t0 = USEC;
+-    for (uint32_t polls = 0; I2C(0x04) & 0x20u; ++polls)
++    for (uint32_t polls = 0; I2C(0x04) & 0x20u; ++polls) {
++        home_checkpoint();
+         if (USEC - t0 >= I2C_FREE_US || polls >= I2C_FREE_US * 64u) {
+             ++input_debug.to_free;
+             break;
+         }
++    }
+     /* +0x10 (Rockbox s5l87xx "IICUNK10") 0 before an access: measured,
+      * bounded, a competing hypothesis (Codex 4/6) */
+     t0 = USEC;
+-    for (uint32_t polls = 0; I2C(0x10) && USEC - t0 < I2C_RDY_US && polls < I2C_RDY_US * 64u; ++polls) ;
++    for (uint32_t polls = 0; I2C(0x10) && USEC - t0 < I2C_RDY_US && polls < I2C_RDY_US * 64u; ++polls)
++        home_checkpoint();
+     if (I2C(0x10)) ++input_debug.to_rdy;
+     /* no stale events; IICCON 0x181 as RetailOS's START (0x22000652):
+      * bit4 (pending: holds SCL) clear, STOP-done (bit13) not enabled */
+@@ -239,11 +248,13 @@
+  * after two good reads in a row agree, so one glitched read can neither
+  * press nor release Home (a phantom Home once launched StockOS right after
+  * the confirm); failed reads keep the level. */
++static int home_due(uint32_t now) {
++    return now-last_poll >= ((home_votes || power_votes || last_failed) ? PMU_POLL_US : PMU_IDLE_US);
++}
+ static COLD void poll_home(void) {
+     uint32_t now = USEC;
+     int line = !(GPIO(0x3cf00144u) & (1u << 6));
+-    int fast = home_votes || last_failed;
+-    if (now - last_poll < (fast ? PMU_POLL_US : PMU_IDLE_US)) return;
++    if (!home_due(now)) return;
+     last_poll = now;
+     trace(6);
+     int level = pmu_read(7, I2C_TRIES);
+@@ -262,6 +273,7 @@
+     fail_run = 0;
+     ++input_debug.ok;
+     input_debug.r7 = (unsigned)level;
++    power_sample((unsigned)level);
+     /* pressed = bit4 clear: RetailOS 0x080fb34c -> 0x083a6f80(14) reads
+      * reg7 bit4 active-low (snap6 RE). The first-read idle (home_idle, kept
+      * for the debug line) was a guess that one garbage read could invert. */
+@@ -287,7 +299,8 @@
+     unsigned volume = GPIO(0x3cf000a4u);
+     if (!(volume & 2)) buttons |= BUTTON_LEFT;
+     if (!(volume & 1)) buttons |= BUTTON_RIGHT;
+-    poll_home();
++    if (!home_enabled) poll_home();
++    else if (n31_home_busy() || home_due(USEC)) home_step();
+     if (home_level) buttons |= BUTTON_HOME;
+     return buttons;
+ }

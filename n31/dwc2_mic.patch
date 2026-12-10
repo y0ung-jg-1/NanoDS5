@@ -1,0 +1,126 @@
+--- a/dcd_dwc2.c
++++ b/dcd_dwc2.c
+@@ -74,6 +74,10 @@
+ enum { AUDIO_OUT = 2 };
+ static uint16_t out_start_frame;
+ static bool out_odd;
++// N31 has one isochronous IN endpoint, the 1 ms microphone stream.
++enum { MIC_IN = 1 };
++static uint16_t mic_start_frame;
++static bool mic_disabling;
+ 
+ CFG_TUD_MEM_SECTION static struct {
+   TUD_EPBUF_DEF(setup_packet, 8);
+@@ -273,6 +277,11 @@
+   }
+ 
+   dwc2_dep_t* dep = &dwc2->ep[dir == TUSB_DIR_IN ? 0 : 1][epnum];
++  if (dir == TUSB_DIR_IN && epnum == MIC_IN) {
++    mic_disabling = false;
++    dwc2->diepempmsk &= ~TU_BIT(MIC_IN);
++    dep->intr = DIEPINT_EPDISD | DIEPINT_XFRC;
++  }
+   dep->ctl = depctl.value;
+   dwc2->daintmsk |= TU_BIT(epnum + DAINT_SHIFT(dir));
+ }
+@@ -292,12 +301,14 @@
+     if ((epnum == 0) || !(dep->diepctl & DIEPCTL_EPENA)) {
+       dep->diepctl |= DIEPCTL_SNAK | (stall ? DIEPCTL_STALL : 0);
+     } else {
+-      // Stop transmitting packets and NAK IN xfers.
+-      dep->diepctl |= DIEPCTL_SNAK;
+-      while ((dep->diepint & DIEPINT_INEPNE) == 0) {}
+-
+-      // Disable the endpoint.
+-      dep->diepctl |= DIEPCTL_EPDIS | (stall ? DIEPCTL_STALL : 0);
++      // SET_INTERFACE can arrive while a missed mic transfer is retiring.
++      if (epnum == MIC_IN && mic_disabling) {
++        if (stall) dep->diepctl |= DIEPCTL_STALL;
++      } else {
++        dep->diepctl |= DIEPCTL_SNAK;
++        for (unsigned spins = 0; (dep->diepint & DIEPINT_INEPNE) == 0 && spins < 100000u; ++spins) {}
++        dep->diepctl |= DIEPCTL_EPDIS | (stall ? DIEPCTL_STALL : 0);
++      }
+-      while ((dep->diepint & DIEPINT_EPDISD_Msk) == 0) {}
++      for (unsigned spins = 0; (dep->diepint & DIEPINT_EPDISD_Msk) == 0 && spins < 100000u; ++spins) {}
+ 
+       dep->diepint = DIEPINT_EPDISD;
+@@ -370,7 +381,11 @@
+     const dwc2_dsts_t dsts = {.value = dwc2->dsts};
+     depctl.set_data0_iso_even = 0;
+     depctl.set_data1_iso_odd = 0;
+-    if (xfer->interval == 1) {
++    if (xfer->interval == 1 || dir == TUSB_DIR_IN) {
++      if (dir == TUSB_DIR_IN) {
++        dwc2->gintsts = GINTSTS_IISOIXFR;
++        mic_start_frame = dsts.frame_number;
++      }
+       const uint32_t odd_now = dsts.frame_number & 1u;
+       if (odd_now) {
+         depctl.set_data0_iso_even = 1;
+@@ -574,6 +589,7 @@
+   usbd_spin_lock(false);
+ 
+   out_odd = false;
++  mic_disabling = false;
+   _dcd_data.allocated_epin_count = 0;
+ 
+   // Disable non-control interrupt
+@@ -750,7 +766,9 @@
+   }
+ 
+   out_odd = false;
+-  dwc2->gintmsk |= GINTMSK_OEPINT | GINTMSK_IEPINT | GINTMSK_PXFRM_IISOOXFRM;
++  mic_disabling = false;
++  dwc2->diepmsk |= DIEPMSK_EPDM;
++  dwc2->gintmsk |= GINTMSK_OEPINT | GINTMSK_IEPINT | GINTMSK_PXFRM_IISOOXFRM | GINTMSK_IISOIXFRM;
+ }
+ 
+ static void handle_enum_done(uint8_t rhport) {
+@@ -893,6 +911,16 @@
+   dwc2_dep_t* epin = &dwc2->epin[epnum];
+   xfer_ctl_t* xfer = XFER_CTL_BASE(epnum, TUSB_DIR_IN);
+ 
++  if (epnum == MIC_IN && mic_disabling) {
++    if (diepint_bm.disabled) {
++      mic_disabling = false;
++      dfifo_flush_tx(dwc2, MIC_IN);
++      epin->ctl |= DIEPCTL_USBAEP;
++      dcd_event_xfer_complete(rhport, TUSB_DIR_IN_MASK | MIC_IN, 0, XFER_RESULT_FAILED, true);
++    }
++    return;
++  }
++
+   if (diepint_bm.xfer_complete) {
+     if ((epnum == 0) && _dcd_data.ep0_pending[TUSB_DIR_IN]) {
+       // EP0 can only handle one packet. Schedule another packet to be transmitted.
+@@ -1158,6 +1186,29 @@
+       }
+     }
+   }
++
++  if (gintsts & GINTSTS_IISOIXFR) {
++    dwc2->gintsts = GINTSTS_IISOIXFR;
++    dwc2_dep_t* ep = &dwc2->epin[MIC_IN];
++    dwc2_depctl_t ctl = {.value = ep->ctl};
++    dwc2_dsts_t status = {.value = dwc2->dsts};
++    if (mic_disabling || !ctl.enable || ctl.type != DEPCTL_EPTYPE_ISOCHRONOUS ||
++        status.suspend_status || (gintsts & GINTSTS_USBRST)) return;
++    // At high speed the host can select any of the eight microframes in 1 ms.
++    // Retry the same hardware FIFO contents until this sample's slot expires.
++    unsigned age = (status.frame_number - mic_start_frame) & 0x3fff;
++    if (age < (status.enum_speed == DCFG_SPEED_HIGH ? 8u : 1u)) {
++      ep->tsiz = (1u << DIEPTSIZ_PKTCNT_Pos) | XFER_CTL_BASE(MIC_IN, TUSB_DIR_IN)->total_len;
++      if (status.frame_number & 1u) ctl.set_data0_iso_even = 1;
++      else ctl.set_data1_iso_odd = 1;
++      ep->ctl = ctl.value;
++    } else {
++      // Let the endpoint-disabled IRQ finish retirement. HID keeps running.
++      mic_disabling = true;
++      dwc2->diepempmsk &= ~TU_BIT(MIC_IN);
++      ep->ctl = ctl.value | DIEPCTL_SNAK | DIEPCTL_EPDIS;
++    }
++  }
+ }
+ 
+ #if CFG_TUD_TEST_MODE

@@ -1,0 +1,19 @@
+--- a/dcd_dwc2.c
++++ b/dcd_dwc2.c
+@@ -380,6 +380,15 @@
+     // Enable tx fifo empty interrupt only if there is data. Note must after depctl enable
+     if (dir == TUSB_DIR_IN && total_bytes != 0) {
+-      dwc2->diepempmsk |= (1 << epnum);
++      // The Nano polls this controller. Stage a whole non-control IN packet
++      // now if it fits, so a host token need not wait for the next IRQ poll.
++      if (epnum != 0 && num_packets == 1 && !xfer->ff &&
++          total_bytes <= 4u * (dep->dtxfsts & DTXFSTS_INEPTFSAV_Msk)) {
++        dwc2->diepempmsk &= ~TU_BIT(epnum);
++        dfifo_write_packet(dwc2, epnum, xfer->buffer, total_bytes);
++        xfer->buffer += total_bytes;
++      } else {
++        dwc2->diepempmsk |= TU_BIT(epnum);
++      }
+     }
+   }
+ }
