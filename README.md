@@ -20,7 +20,7 @@
 
 ## 安装
 
-1. 从 [Releases](../../releases) 下载 `NanoDS5-v0.1.4.zip` 并解压。
+1. 从 [Releases](../../releases) 下载 `NanoDS5-v0.1.5.zip` 并解压。
 2. 把 iPod 接到电脑，在访达或资源管理器里打开它，把解压出的 `Apps` 文件夹拷到 iPod 根目录，和原有的 `Apps` 合并。合并后应能看到 `Apps/NanoDS5.nanoapp` 和 `Apps/NanoDS5/kernel.bin`。
 3. 推出 iPod，主屏上会出现 NanoDS5。
 

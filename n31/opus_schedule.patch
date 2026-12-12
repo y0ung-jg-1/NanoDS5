@@ -4,7 +4,7 @@
    endif()
  endif()
 +
-+# Keep the complete firmware under its 256 KiB initialized-image limit.
++# Optimize the CELT hot paths while keeping cold code small.
 +set_property(SOURCE celt/kiss_fft.c celt/mdct.c celt/pitch.c celt/celt_lpc.c
 +             celt/vq.c celt/bands.c APPEND PROPERTY COMPILE_OPTIONS -O3)
 +set_property(SOURCE src/opus_encoder.c celt/celt.c celt/celt_encoder.c celt/celt_decoder.c APPEND PROPERTY COMPILE_OPTIONS -O2)
@@ -69,7 +69,13 @@
 +   n31_codec_checkpoint();
     /* Pre-rotation */
     {
-@@ -369,4 +370,5 @@
+@@ -302,4 +303,5 @@
+    }
+ #endif
++   n31_codec_checkpoint();
+    /* Pre-rotate */
+    {
+@@ -369,4 +371,5 @@
     }
 
 +   n31_codec_checkpoint();
@@ -97,7 +103,7 @@
 +         if ((i & 127) == 0) n31_codec_checkpoint();
           x = RES2SIG(pcmp[CC*i]);
           /* Apply pre-emphasis */
-@@ -1376,5 +1377,7 @@
+@@ -1376,9 +1377,12 @@
     }
  #ifdef FIXED_POINT
 +   n31_codec_checkpoint();
@@ -105,6 +111,63 @@
 +   n31_codec_checkpoint();
  #endif
     fail = tone_lpc(x, N, delay, lpc);
+    /* If our LPC filter resonates too close to DC, retry the analysis with down-sampling. */
+    while (delay <= Fs/3000 && (fail || (lpc[0] > QCONST32(1.f, 29) && lpc[1] < 0))) {
++      n31_codec_checkpoint();
+       delay *= 2;
+       fail = tone_lpc(x, N, delay, lpc);
+@@ -1425,4 +1429,22 @@
+    mode = st->mode;
+    overlap = mode->overlap;
++   /* With both gains zero the comb filter is an identity. Keep the
++      original overlap and pitch history for a possible tone next frame. */
++   if (complexity == 0 && !st->prefilter_gain && N <= max_period &&
++       (!enabled || toneishness <= QCONST32(.99f, 29))) {
++      for (c=0;c<CC;c++) {
++         celt_sig *block = in+c*(N+overlap);
++         celt_sig *history = prefilter_mem+c*max_period;
++         OPUS_COPY(block, st->in_mem+c*overlap, overlap);
++         OPUS_COPY(st->in_mem+c*overlap, block+N, overlap);
++         OPUS_MOVE(history, history+N, max_period-N);
++         OPUS_COPY(history+max_period-N, block+overlap, N);
++      }
++      *pitch = COMBFILTER_MINPERIOD;
++      *gain = 0;
++      *qgain = 0;
++      RESTORE_STACK;
++      return 0;
++   }
+    ALLOC(_pre, CC*(N+max_period), celt_sig);
+
+@@ -2184,6 +2206,6 @@
+       surround_masking = mask_avg;
+    }
+-   /* Temporal VBR (but not for LFE) */
+-   if (!st->lfe)
++   /* Fixed-rate NanoDS5 streams never use the VBR history. */
++   if (st->vbr && !st->lfe)
+    {
+       celt_glog follow=-QCONST32(10.0f, DB_SHIFT-5);
+@@ -2298,4 +2320,5 @@
+          &st->delayedIntra, st->complexity >= 4, st->loss_rate, st->lfe);
+
++   n31_codec_checkpoint();
+    tf_encode(start, end, isTransient, tf_res, LM, tf_select, enc);
+
+@@ -2397,4 +2420,5 @@
+         {  1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 4, 5, 6,  8, 8};
+
++      n31_codec_checkpoint();
+       /* Always use MS for 2.5 ms frames until we can do a better analysis */
+       if (LM!=0)
+@@ -2804,5 +2828,6 @@
+
+    if (isTransient || transient_got_disabled)
+-      st->consec_transient++;
++      /* Anti-collapse tests only whether this count is below two. */
++      st->consec_transient = IMIN(2, st->consec_transient+1);
+    else
+       st->consec_transient=0;
 --- a/celt/celt_decoder.c
 +++ b/celt/celt_decoder.c
 @@ -386,4 +386,5 @@
@@ -135,18 +198,56 @@
     comb_filter_const(y+i, x+i, T1, N-i, g10, g11, g12, arch);
 --- a/src/opus_encoder.c
 +++ b/src/opus_encoder.c
-@@ -1090,4 +1090,5 @@
+@@ -486,4 +486,5 @@
+    for (c=0;c<channels;c++)
+    {
++      n31_codec_checkpoint();
+       for (i=0;i<len;i++)
+       {
+@@ -1090,4 +1091,5 @@
     sample_max = RES2INT16(celt_maxabs_res(pcm, len));
 
 +   n31_codec_checkpoint();
     /* Compute the right shift required in the MAC to avoid an overflow */
     max_shift = celt_ilog2(len);
-@@ -1098,4 +1099,5 @@
+@@ -1098,4 +1100,5 @@
        energy += SHR32(MULT16_16(RES2INT16(pcm[i]), RES2INT16(pcm[i])), shift);
 
 +   n31_codec_checkpoint();
     /* Normalize energy by the frame size and left-shift back to the original position */
     energy /= len;
+@@ -1244,5 +1247,9 @@
+     if (st->application != OPUS_APPLICATION_RESTRICTED_SILK)
+         celt_encoder_ctl(celt_enc, CELT_GET_MODE(&celt_mode));
+-    is_silence = is_digital_silence(pcm, frame_size, st->channels, lsb_depth);
++    /* NanoDS5 uses restricted CELT with DTX disabled. The outer Opus
++       activity and stereo width estimates only feed DTX and mode selection.
++       CELT still runs its own silence detection and updates all its history. */
++    if (st->application != OPUS_APPLICATION_RESTRICTED_CELT || st->use_dtx)
++       is_silence = is_digital_silence(pcm, frame_size, st->channels, lsb_depth);
+ #ifndef DISABLE_FLOAT_API
+     analysis_info.valid = 0;
+@@ -1313,5 +1320,5 @@
+ #endif
+     {
+-       if (!is_silence)
++       if (!is_silence && (st->application != OPUS_APPLICATION_RESTRICTED_CELT || st->use_dtx))
+        {
+           st->peak_signal_energy = MAX32(MULT16_32_Q15(QCONST16(0.999f, 15), st->peak_signal_energy),
+@@ -1319,5 +1326,5 @@
+        }
+     }
+-    if (st->channels==2 && st->force_channels!=1)
++    if (st->application != OPUS_APPLICATION_RESTRICTED_CELT && st->channels==2 && st->force_channels!=1)
+        stereo_width = compute_stereo_width(pcm, frame_size, st->Fs, &st->width_mem);
+     else
+@@ -1924,5 +1931,5 @@
+     }
+ #endif
+-    else if (st->mode == MODE_CELT_ONLY) {
++    else if (st->mode == MODE_CELT_ONLY && (st->application != OPUS_APPLICATION_RESTRICTED_CELT || st->use_dtx)) {
+        opus_val32 noise_energy = compute_frame_energy(pcm, frame_size, st->channels, st->arch);
+        /* Boosting peak energy a bit because we didn't just average the active frames. */
 --- a/celt/arch.h
 +++ b/celt/arch.h
 @@ -59 +59,3 @@
@@ -154,3 +255,43 @@
 +/* NanoOS aborts via the board fault handler. It has no stderr and the
 +   override ignores these arguments. Keep the checks and omit their strings. */
 +#define CELT_FATAL(str) celt_fatal(0, 0, 0)
+--- a/celt/rate.c
++++ b/celt/rate.c
+@@ -40,4 +40,5 @@
+ #include "rate.h"
+ #include "quant_bands.h"
++#include "mathops.h"
+
+ static const unsigned char LOG2_FRAC_TABLE[24]={
+@@ -639,4 +640,5 @@
+       bits2[j] = bits2j;
+    }
++   n31_codec_checkpoint();
+    codedBands = interp_bits2pulses(m, start, end, skip_start, bits1, bits2, thresh, cap,
+          total, balance, skip_rsv, intensity, intensity_rsv, dual_stereo, dual_stereo_rsv,
+--- a/celt/fixed_generic.h
++++ b/celt/fixed_generic.h
+@@ -37,6 +37,8 @@
+ #define MULT16_16SU(a,b) ((opus_val32)(opus_val16)(a)*(opus_val32)(opus_uint16)(b))
+
++/* Cortex-A5 has SMULL. Use the exact wide product for 16x32 only.
++   The 32x32 split products below round differently and must stay intact. */
+ /** 16x32 multiplication, followed by a 16-bit shift right. Results fits in 32 bits */
+-#if OPUS_FAST_INT64
++#if OPUS_FAST_INT64 || defined(__ARM_FEATURE_DSP)
+ #define MULT16_32_Q16(a,b) ((opus_val32)SHR((opus_int64)((opus_val16)(a))*(b),16))
+ #else
+@@ -45,5 +47,5 @@
+
+ /** 16x32 multiplication, followed by a 16-bit shift right (round-to-nearest). Results fits in 32 bits */
+-#if OPUS_FAST_INT64
++#if OPUS_FAST_INT64 || defined(__ARM_FEATURE_DSP)
+ #define MULT16_32_P16(a,b) ((opus_val32)PSHR((opus_int64)((opus_val16)(a))*(b),16))
+ #else
+@@ -52,5 +54,5 @@
+
+ /** 16x32 multiplication, followed by a 15-bit shift right. Results fits in 32 bits */
+-#if OPUS_FAST_INT64
++#if OPUS_FAST_INT64 || defined(__ARM_FEATURE_DSP)
+ #define MULT16_32_Q15(a,b) ((opus_val32)SHR((opus_int64)((opus_val16)(a))*(b),15))
+ #else

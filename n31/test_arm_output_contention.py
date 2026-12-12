@@ -195,7 +195,14 @@ def disconnect_during_playback(elf, speed, size):
     b.give_credit(1)
     assert not b.service(), "next game or audio packet started during disconnect"
     b.receive(bytes.fromhex("04 0f 04 0c 01 06 04"))
-    game = reassemble(b.service(), 79, link=17, mtu=mtu)
+    # The returned command credit can start the boot AFH policy on release builds.
+    wire = b.service()
+    if wire in (bytes.fromhex("01 49 0c 01 00"), bytes.fromhex("01 49 0c 01 01")):
+        b.complete(0x0c49, 0)
+        assert b.service() == bytes.fromhex("01 48 0c 00")
+        b.complete(0x0c48, 0, wire[-1:])
+        wire = b.service()
+    game = reassemble(wire, 79, link=17, mtu=mtu)
     assert game[6:8] == bytes([61, 62]) and game == sealed(game[:-4])
 
 

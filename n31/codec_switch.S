@@ -29,6 +29,7 @@ CHECKPOINT pitch_search
 CHECKPOINT celt_encode_with_ec
 CHECKPOINT celt_preemphasis
 CHECKPOINT quant_coarse_energy
+CHECKPOINT quant_fine_energy
 CHECKPOINT remove_doubling
 CHECKPOINT clt_mdct_backward_c
 CHECKPOINT alg_unquant

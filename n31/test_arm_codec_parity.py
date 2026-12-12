@@ -57,6 +57,15 @@ def check_overlap(elf):
                     assert bytes(b.cpu.mem_read(SCRATCH, len(seed))) == expected
                     count += 1
     print(f"{count} aligned, unaligned and overlapping ARM memmove cases passed")
+    for size in (*range(33), 63, 127, 192, 255, 256, 257, 511, 512, 513, 1024):
+        for start in range(1024, 1028):
+            expected = bytearray(seed)
+            expected[start : start + size] = b"\xad" * size
+            b.cpu.mem_write(SCRATCH, seed)
+            result = b.run("__wrap_memset", SCRATCH + start, 0x1ad, size)
+            assert result == SCRATCH + start
+            assert bytes(b.cpu.mem_read(SCRATCH, len(seed))) == expected
+    print("ARM codec memset preserved exact bounds across alignment and slice edges")
 
 
 def compare(old, new, lib, frames):

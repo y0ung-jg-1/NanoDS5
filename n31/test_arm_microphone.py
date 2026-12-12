@@ -147,10 +147,11 @@ def sustained(elf, lib, duration, usb_mouse=False, pmu_stall=False, mute_test=Fa
     radio_mode = 1
     if usb_mouse:
         b, usb = connect_mouse(elf, 2, wake_keyboard, edge=edge_profiles)
+        # Drain the attachment report before timing the first live input.
+        usb.tick(900)
+        usb.complete(0x83)
         if wake_keyboard:
             edges = observe_wake_pulse(b)
-            usb.tick(900)
-            usb.complete(0x83)
             usb.control(0, 3, 1, 0, 0)
             usb.event(4, b"")
             state = bytearray(75)
@@ -170,9 +171,9 @@ def sustained(elf, lib, duration, usb_mouse=False, pmu_stall=False, mute_test=Fa
                 slots = b"".join(bytes([btn,253,0,1,6,0,2]) for btn in [22,*range(8,16)])
                 usb.control(0x41,2,0xfb,4,len(slots),slots)
         b.receive(bytes.fromhex("04 0e 03 01 00 00"))  # One HCI command credit.
-        if afh_test:
-            if "ds5_nano_afh_request" not in b.symbols:
-                raise ValueError("--afh requires a diagnostic or AFH-enabled image")
+        if afh_test and "ds5_nano_afh_request" not in b.symbols:
+            raise ValueError("--afh requires a diagnostic or AFH-enabled image")
+        if "ds5_nano_afh_request" in b.symbols:
             # An image with a boot radio policy writes it and verifies it before audio starts.
             b.fifo_space = 1024
             boot_command = b.service()

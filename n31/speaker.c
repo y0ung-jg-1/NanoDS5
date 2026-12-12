@@ -13,6 +13,9 @@ extern void reset_stockos(void) __attribute__((noreturn));
 static uint32_t stack[16384] __attribute__((aligned(8)));
 static uint32_t *foreground, *worker;
 static uint8_t encoder_storage[32768] __attribute__((aligned(8)));
+static uint8_t encoder_before[sizeof(encoder_storage)] __attribute__((aligned(8)));
+static unsigned zero_blocks;
+static bool repeat_silence;
 /* The USB producer fills a seventh bank. It can reclaim this bank only
  * after the frame leaves the queue, which is checked before every resume. */
 static const int16_t *speaker_pcm;
@@ -79,7 +82,7 @@ void *__wrap_memmove(void *dest,const void *src,size_t size)
 }
 void *__wrap_memset(void *dest,int value,size_t size)
 {
-    if (!in_codec || size<256) return __real_memset(dest,value,size);
+    if (!in_codec || size<16) return __real_memset(dest,value,size);
     uint8_t *d=dest;
     uint32_t word=(uint8_t)value*0x01010101u;
     for (;size>=256;d+=256,size-=256) {
@@ -87,7 +90,14 @@ void *__wrap_memset(void *dest,int value,size_t size)
         if ((uintptr_t)d&3) __real_memset(d,value,256);
         else for (unsigned i=0;i<64;i++) ((alias_word *)d)[i]=word;
     }
-    __real_memset(d,value,size);
+    /* Small CELT scratch arrays otherwise fall back to a byte at a time. */
+    if (!((uintptr_t)d&3)) {
+        for (;size>=16;d+=16,size-=16) {
+            alias_word *p=(alias_word *)d;
+            p[0]=p[1]=p[2]=p[3]=word;
+        }
+    }
+    if (size) __real_memset(d,value,size);
     return dest;
 }
 /* Opus and newlib invoke their fatal handlers only on a failed internal
@@ -103,19 +113,62 @@ void n31_codec_fault(void)
 void __wrap_abort(void) __attribute__((noreturn,alias("n31_codec_fault")));
 void __wrap___chk_fail(void) __attribute__((noreturn,alias("n31_codec_fault")));
 void __wrap___stack_chk_fail(void) __attribute__((noreturn,alias("n31_codec_fault")));
+
+/* A zero USB block can still leave a filter tail. Only after the second
+ * consecutive block are both the 13-sample history and the resampled PCM
+ * guaranteed zero. Never use a level threshold for quiet attacks. */
+static bool zero_input(void)
+{
+    for (unsigned i=0;i<512*2;i++)
+        if (speaker_pcm[i]) return false;
+    return true;
+}
+
+/* Opus documents its complete state as a contiguous, shallow-copyable
+ * object. A zero frame that leaves *all* of it unchanged will repeat the
+ * same packet indefinitely. Probe occasionally while its filters settle. */
+static bool encoder_unchanged(void)
+{
+    const alias_word *a=(const alias_word *)encoder_storage;
+    const alias_word *b=(const alias_word *)encoder_before;
+    for (unsigned i=0;i<sizeof(encoder_storage)/sizeof(*a);i++) {
+        if (!(i&255)) n31_codec_checkpoint();
+        if (a[i]!=b[i]) return false;
+    }
+    return true;
+}
+
 static void encode_frame(void)
 {
     OpusEncoder *encoder=(OpusEncoder *)encoder_storage;
     if (prev_epoch!=frame.epoch || frame.frame!=prev_frame+1) {
         resampler.started=0;
+        zero_blocks=0;
+        repeat_silence=false;
         int size=opus_encoder_get_size(2);
         if (size<=0 || (unsigned)size>sizeof(encoder_storage) || ds5_speaker_init(encoder)!=OPUS_OK)
             n31_codec_fault();
     }
     n31_codec_checkpoint();
-    ds5_speaker_resample(&resampler,speaker_pcm,stereo,n31_codec_checkpoint);
+    if (!zero_input()) {
+        zero_blocks=0;
+        repeat_silence=false;
+    } else if (zero_blocks<16) ++zero_blocks;
+    if (zero_blocks<=2)
+        ds5_speaker_resample(&resampler,speaker_pcm,stereo,n31_codec_checkpoint);
     n31_codec_checkpoint();
-    if (ds5_speaker_encode(encoder,stereo,frame.opus)!=OPUS_OK) n31_codec_fault();
+    /* ds5_codec_work only replaces the tag. Keep frame.opus, while the
+     * foreground still sends fresh haptics, routing, counters and CRC. */
+    if (!repeat_silence) {
+        bool probe=zero_blocks==16;
+        if (probe) memcpy(encoder_before,encoder_storage,sizeof(encoder_storage));
+        if (ds5_speaker_encode(encoder,stereo,frame.opus)!=OPUS_OK) n31_codec_fault();
+        if (probe) {
+            repeat_silence=encoder_unchanged();
+            /* Retain the empty resampler history until the next probe. */
+            if (!repeat_silence) zero_blocks=2;
+        }
+    }
     finished=true;
     n31_stack_switch(&worker,foreground);
     __builtin_unreachable();
